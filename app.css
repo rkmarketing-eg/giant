@@ -1256,3 +1256,33 @@ body.sheet-open .bottomnav { display: none; }
     grid-template-areas: "name qty price sum del";
   }
 }
+
+
+/* شريط «فيه تحديث» */
+.update-bar {
+  position: fixed;
+  inset-inline: 12px;
+  bottom: calc(var(--nav-h) + 12px);
+  z-index: 70;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: var(--brand-deep);
+  color: var(--on-brand);
+  box-shadow: 0 10px 24px rgba(11, 61, 35, .3);
+  font-size: 13.5px;
+}
+.update-bar[hidden] { display: none; }
+.update-bar button {
+  border: 0;
+  border-radius: 9px;
+  padding: 8px 14px;
+  background: var(--gold);
+  color: #2B1B00;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}

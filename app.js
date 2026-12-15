@@ -2046,6 +2046,10 @@ window.Screens.settings = {
         '<button class="btn ghost" type="button" style="color:var(--bad);border-color:var(--bad)" onclick="App.clearAll()">امسح كل البيانات</button>' +
       '</div>');
 
+    html += card('تثبيت على الشاشة الرئيسية',
+      '<p class="small-note">تقدر تثبّت النظام على شاشة التليفون زي أي تطبيق، ويفتح بعدها من غير شريط المتصفح وبيشتغل أوفلاين.</p>' +
+      '<div class="actions" style="margin-top:10px"><button class="btn" type="button" onclick="App.installApp()">ثبّت التطبيق</button></div>');
+
     html += card('عن النظام',
       '<div class="rows narrow">' +
         line('الإصدار', '1.0') +
@@ -3939,6 +3943,15 @@ const App = {
     App.go('dashboard');
   },
 
+  installApp() {
+    if (deferredInstallPrompt) {
+      deferredInstallPrompt.prompt();
+      deferredInstallPrompt.userChoice.then(function () { deferredInstallPrompt = null; });
+      return;
+    }
+    toast('افتح قايمة المتصفح واختار «تثبيت التطبيق» أو «إضافة إلى الشاشة الرئيسية»');
+  },
+
   resetDemo() {
     resetDemo();
     toast('رجعت بيانات العرض');
@@ -3947,6 +3960,54 @@ const App = {
 };
 
 window.App = App;
+
+// ---------- تثبيت التطبيق والتحديثات ----------
+let deferredInstallPrompt = null;
+
+window.addEventListener('beforeinstallprompt', function (event) {
+  event.preventDefault();
+  deferredInstallPrompt = event;
+});
+
+function showUpdateBar(worker) {
+  const bar = document.getElementById('updateBar');
+  if (!bar) return;
+  bar.hidden = false;
+  const button = bar.querySelector('button');
+  button.onclick = function () {
+    button.textContent = 'جاري التحديث…';
+    worker.postMessage('skip-waiting');
+  };
+}
+
+function registerServiceWorker() {
+  if (!('serviceWorker' in navigator)) return;
+  if (location.protocol !== 'https:' && location.hostname !== 'localhost') return;
+
+  let reloading = false;
+  navigator.serviceWorker.addEventListener('controllerchange', function () {
+    if (reloading) return;
+    reloading = true;
+    location.reload();
+  });
+
+  window.addEventListener('load', function () {
+    navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(function (registration) {
+      registration.addEventListener('updatefound', function () {
+        const worker = registration.installing;
+        if (!worker) return;
+        worker.addEventListener('statechange', function () {
+          if (worker.state === 'installed' && navigator.serviceWorker.controller) showUpdateBar(worker);
+        });
+      });
+
+      // كل ساعة بنسأل لو فيه نسخة جديدة
+      setInterval(function () { registration.update().catch(function () {}); }, 60 * 60 * 1000);
+    }).catch(function (error) {
+      console.warn('service worker', error);
+    });
+  });
+}
 
 // ---------- التشغيل ----------
 function boot() {
@@ -3981,6 +4042,7 @@ function boot() {
   });
 
   route();
+  registerServiceWorker();
 }
 
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
