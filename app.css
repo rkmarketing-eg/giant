@@ -1241,3 +1241,18 @@ body.sheet-open .bottomnav { display: none; }
   text-align: left;
   unicode-bidi: isolate;
 }
+
+/* سطر بند المشتريات: صنف / كمية / سعر / إجمالي */
+.line-row.pur {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-areas:
+    "name name"
+    "qty price"
+    "sum del";
+}
+@media (min-width: 900px) {
+  .line-row.pur {
+    grid-template-columns: minmax(0, 2.4fr) 90px 110px 110px 34px;
+    grid-template-areas: "name qty price sum del";
+  }
+}

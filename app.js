@@ -359,14 +359,20 @@ function blankDB() {
       address: '',
       currency: 'ج.م',
       nextNo: 1,
+      nextPurchaseNo: 1,
       openedAt: today(),
       savedAt: '',
+      cashOpening: { 'كاش': 0, 'تحويل بنكي': 0, 'إنستا باي': 0, 'فودافون كاش': 0, 'شيك': 0 },
     },
     items: [],
     customers: [],
+    suppliers: [],
     moves: [],
     invoices: [],
     payments: [],
+    purchases: [],
+    supplierPayments: [],
+    expenses: [],
   };
 }
 
@@ -375,9 +381,50 @@ function migrate(data) {
   const out = blankDB();
   if (!data || typeof data !== 'object') return out;
   out.settings = Object.assign(out.settings, data.settings || {});
-  ['items', 'customers', 'moves', 'invoices', 'payments'].forEach((key) => {
-    out[key] = Array.isArray(data[key]) ? data[key] : [];
-  });
+  ['items', 'customers', 'suppliers', 'moves', 'invoices', 'payments', 'purchases', 'supplierPayments', 'expenses']
+    .forEach((key) => {
+      out[key] = Array.isArray(data[key]) ? data[key] : [];
+    });
+  out.settings.cashOpening = Object.assign(
+    { 'كاش': 0, 'تحويل بنكي': 0, 'إنستا باي': 0, 'فودافون كاش': 0, 'شيك': 0 },
+    out.settings.cashOpening || {}
+  );
+
+  // النسخ القديمة كانت بتسجل البضاعة الداخلة كحركة مخزن. بنحولها لفواتير مشتريات
+  // عشان المشتريات تبقى ليها مورد ومستحق.
+  const legacy = out.moves.filter((move) => move.kind !== 'adjust');
+  if (legacy.length) {
+    let supplier = out.suppliers.find((entry) => entry.name === 'مورد غير محدد');
+    if (!supplier) {
+      supplier = { id: 'sup-legacy', code: 'S-00', name: 'مورد غير محدد', phone: '', area: '', opening: 0, note: 'من نسخة قديمة' };
+      out.suppliers.push(supplier);
+    }
+    legacy.forEach((move) => {
+      const item = out.items.find((entry) => entry.id === move.itemId);
+      out.purchases.push({
+        id: 'pur-' + move.id,
+        no: 'PUR-قديم-' + String(out.purchases.length + 1),
+        date: move.date || out.settings.openedAt,
+        supplierId: supplier.id,
+        lines: [{
+          itemId: move.itemId,
+          name: item ? item.name : '',
+          qty: n(move.qty),
+          unit: 'base',
+          base: n(move.qty),
+          price: n(move.price),
+          total: round2(n(move.qty) * n(move.price)),
+        }],
+        shipping: 0,
+        discount: 0,
+        paid: 0,
+        method: 'كاش',
+        note: move.note || 'حركة قديمة',
+        created: new Date().toISOString(),
+      });
+    });
+    out.moves = out.moves.filter((move) => move.kind === 'adjust');
+  }
   out.v = 1;
   return out;
 }
@@ -453,6 +500,11 @@ function stockOf(itemId) {
   let total = item ? n(item.opening) : 0;
   for (const move of DB.moves) {
     if (move.itemId === itemId) total += n(move.qty);
+  }
+  for (const purchase of DB.purchases) {
+    for (const row of purchase.lines) {
+      if (row.itemId === itemId) total += n(row.base);
+    }
   }
   for (const invoice of DB.invoices) {
     for (const row of invoice.lines) {
@@ -657,6 +709,7 @@ function addInvoice(data) {
     date: data.date || today(),
     customerId: data.customerId,
     kind: data.kind === 'credit' ? 'credit' : 'cash',
+    method: data.method || 'كاش',
     lines: (data.lines || []).map((row) => ({
       itemId: row.itemId,
       name: row.name || itemName(row.itemId),
@@ -780,6 +833,316 @@ function resetDemo() {
   setCurrency(DB.settings.currency);
 }
 
+/* ---------- الموردين ---------- */
+function supplierById(id) { return DB.suppliers.find((supplier) => supplier.id === id) || null; }
+function supplierName(id) { const supplier = supplierById(id); return supplier ? supplier.name : 'مورد محذوف'; }
+
+function nextSupplierCode() {
+  const numbers = DB.suppliers.map((supplier) => Number(String(supplier.code || '').replace(/\D/g, '')) || 0);
+  return 'S-' + String(Math.max(0, ...numbers) + 1).padStart(2, '0');
+}
+
+function saveSupplier(data, id) {
+  const existing = id ? supplierById(id) : null;
+  const record = {
+    id: existing ? existing.id : uid('sup'),
+    code: data.code || (existing ? existing.code : nextSupplierCode()),
+    name: data.name,
+    phone: data.phone || '',
+    area: data.area || '',
+    opening: existing ? n(existing.opening) : n(data.opening),
+    note: data.note || '',
+  };
+  if (existing) Object.assign(existing, record);
+  else DB.suppliers.push(record);
+  saveDB();
+  return record;
+}
+
+function deleteSupplier(id) {
+  const used = DB.purchases.some((purchase) => purchase.supplierId === id) ||
+    DB.supplierPayments.some((payment) => payment.supplierId === id);
+  if (used) return { ok: false, reason: 'المورد عليه مشتريات أو دفعات — مينفعش يتمسح.' };
+  DB.suppliers = DB.suppliers.filter((supplier) => supplier.id !== id);
+  saveDB();
+  return { ok: true };
+}
+
+/* ---------- المشتريات ---------- */
+function nextPurchaseNo() {
+  return 'PUR-' + String(n(DB.settings.nextPurchaseNo) || 1).padStart(4, '0');
+}
+
+function purchaseTotal(purchase) {
+  return round2(sum(purchase.lines.map((row) => n(row.total))) + n(purchase.shipping) - n(purchase.discount));
+}
+
+// المدفوع في الفاتورة وقت الشراء + أي دفعة مربوطة بيها بعد كده
+function purchasePaid(purchase) {
+  return round2(n(purchase.paid) + sum(DB.supplierPayments
+    .filter((payment) => payment.purchaseId === purchase.id)
+    .map((payment) => n(payment.amount))));
+}
+
+function purchaseRemaining(purchase) { return round2(purchaseTotal(purchase) - purchasePaid(purchase)); }
+
+function addPurchase(data) {
+  const purchase = {
+    id: uid('pur'),
+    no: nextPurchaseNo(),
+    date: data.date || today(),
+    supplierId: data.supplierId,
+    lines: (data.lines || []).map((row) => ({
+      itemId: row.itemId,
+      name: row.name || itemName(row.itemId),
+      qty: n(row.qty),
+      unit: row.unit === 'kg' ? 'kg' : 'base',
+      base: round3(row.base),
+      price: n(row.price),
+      total: round2(n(row.qty) * n(row.price)),
+    })),
+    shipping: n(data.shipping),
+    discount: n(data.discount),
+    paid: n(data.paid),
+    method: data.method || 'كاش',
+    note: data.note || '',
+    created: new Date().toISOString(),
+  };
+  DB.settings.nextPurchaseNo = n(DB.settings.nextPurchaseNo) + 1;
+  DB.purchases.push(purchase);
+  saveDB();
+  return purchase;
+}
+
+function deletePurchase(id) {
+  DB.purchases = DB.purchases.filter((purchase) => purchase.id !== id);
+  DB.supplierPayments = DB.supplierPayments.map((payment) =>
+    payment.purchaseId === id ? Object.assign({}, payment, { purchaseId: '' }) : payment);
+  saveDB();
+}
+
+// رصيد المورد = رصيد افتتاحي + متبقي المشتريات − الدفعات
+function supplierBalance(id) {
+  const supplier = supplierById(id);
+  let balance = supplier ? n(supplier.opening) : 0;
+  for (const purchase of DB.purchases) {
+    if (purchase.supplierId === id) balance += purchaseTotal(purchase) - n(purchase.paid);
+  }
+  for (const payment of DB.supplierPayments) {
+    if (payment.supplierId === id) balance -= n(payment.amount);
+  }
+  return round2(balance);
+}
+
+function totalSupplierDebt() {
+  return round2(sum(DB.suppliers.map((supplier) => Math.max(0, supplierBalance(supplier.id)))));
+}
+
+function addSupplierPayment(data) {
+  const payment = {
+    id: uid('spay'),
+    date: data.date || today(),
+    supplierId: data.supplierId,
+    purchaseId: data.purchaseId || '',
+    amount: n(data.amount),
+    method: data.method || 'كاش',
+    note: data.note || '',
+    created: new Date().toISOString(),
+  };
+  DB.supplierPayments.push(payment);
+  saveDB();
+  return payment;
+}
+
+function deleteSupplierPayment(id) {
+  DB.supplierPayments = DB.supplierPayments.filter((payment) => payment.id !== id);
+  saveDB();
+}
+
+function supplierStatement(supplierId) {
+  const supplier = supplierById(supplierId);
+  const rows = [];
+
+  for (const purchase of DB.purchases.filter((entry) => entry.supplierId === supplierId)) {
+    const total = purchaseTotal(purchase);
+    rows.push({
+      date: purchase.date,
+      order: 1,
+      label: 'فاتورة مشتريات ' + purchase.no,
+      detail: n(purchase.paid) > 0 ? 'مدفوع عند الشراء ' + money(n(purchase.paid)) : '',
+      debit: total,
+      credit: n(purchase.paid),
+    });
+  }
+
+  for (const payment of DB.supplierPayments.filter((entry) => entry.supplierId === supplierId)) {
+    const purchase = payment.purchaseId ? DB.purchases.find((entry) => entry.id === payment.purchaseId) : null;
+    rows.push({
+      date: payment.date,
+      order: 2,
+      label: purchase ? 'دفعة على ' + purchase.no : 'دفعة على الحساب',
+      detail: payment.method || '',
+      debit: 0,
+      credit: n(payment.amount),
+    });
+  }
+
+  rows.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.order - b.order));
+
+  const opening = supplier ? n(supplier.opening) : 0;
+  let running = opening;
+  for (const row of rows) {
+    running = round2(running + row.debit - row.credit);
+    row.balance = running;
+  }
+  return { opening, rows, closing: running };
+}
+
+/* ---------- المصاريف ---------- */
+function expenseCategories() {
+  return ['بنزين', 'مرتبات', 'إيجار', 'كهرباء ومياه', 'اتصالات', 'صيانة', 'تغليف', 'مواصلات', 'بقشيش', 'أخرى'];
+}
+
+function addExpense(data) {
+  const expense = {
+    id: uid('exp'),
+    date: data.date || today(),
+    category: data.category || 'أخرى',
+    amount: n(data.amount),
+    method: data.method || 'كاش',
+    note: data.note || '',
+    created: new Date().toISOString(),
+  };
+  DB.expenses.push(expense);
+  saveDB();
+  return expense;
+}
+
+function deleteExpense(id) {
+  DB.expenses = DB.expenses.filter((expense) => expense.id !== id);
+  saveDB();
+}
+
+/* ---------- الخزنة: فلوس كل طريقة دفع ---------- */
+function inRange(date, from, to) {
+  const day = String(date || '');
+  if (from && day < from) return false;
+  if (to && day > to) return false;
+  return true;
+}
+
+// كل حركة فلوس على طريقة دفع معينة: داخل وخارج
+function methodFlow(method, from, to) {
+  let inflow = 0;
+  let outflow = 0;
+
+  // داخل: فواتير البيع الكاش + تحصيلات العملاء
+  for (const invoice of DB.invoices) {
+    if (invoice.kind !== 'cash') continue;
+    if ((invoice.method || 'كاش') !== method) continue;
+    if (!inRange(invoice.date, from, to)) continue;
+    inflow += invoiceTotal(invoice);
+  }
+  for (const payment of DB.payments) {
+    if ((payment.method || 'كاش') !== method) continue;
+    if (!inRange(payment.date, from, to)) continue;
+    inflow += n(payment.amount);
+  }
+
+  // خارج: المدفوع في المشتريات + دفعات الموردين + المصاريف
+  for (const purchase of DB.purchases) {
+    if ((purchase.method || 'كاش') !== method) continue;
+    if (!inRange(purchase.date, from, to)) continue;
+    outflow += n(purchase.paid);
+  }
+  for (const payment of DB.supplierPayments) {
+    if ((payment.method || 'كاش') !== method) continue;
+    if (!inRange(payment.date, from, to)) continue;
+    outflow += n(payment.amount);
+  }
+  for (const expense of DB.expenses) {
+    if ((expense.method || 'كاش') !== method) continue;
+    if (!inRange(expense.date, from, to)) continue;
+    outflow += n(expense.amount);
+  }
+
+  return { inflow: round2(inflow), outflow: round2(outflow) };
+}
+
+function cashOpening(method) {
+  const openings = DB.settings.cashOpening || {};
+  return n(openings[method]);
+}
+
+function methodBalance(method) {
+  const flow = methodFlow(method, null, null);
+  return round2(cashOpening(method) + flow.inflow - flow.outflow);
+}
+
+function totalCash() {
+  return round2(sum(paymentMethods().map((method) => methodBalance(method))));
+}
+
+/* ---------- التكلفة والأرباح ---------- */
+// متوسط تكلفة الصنف: من رصيده الافتتاحي (بتكلفته) وكل المشتريات
+function avgCost(itemId) {
+  const item = itemById(itemId);
+  if (!item) return 0;
+
+  let value = n(item.opening) * n(item.cost);
+  let quantity = n(item.opening);
+
+  for (const purchase of DB.purchases) {
+    for (const row of purchase.lines) {
+      if (row.itemId !== itemId) continue;
+      value += n(row.base) * n(row.price);
+      quantity += n(row.base);
+    }
+  }
+
+  if (quantity <= 0) return n(item.cost);
+  return round2(value / quantity);
+}
+
+// تقرير شهر: مبيعات، تكلفة البضاعة المباعة، ربح إجمالي، مصاريف، صافي
+function monthStats(month) {
+  const inMonth = (date) => String(date || '').slice(0, 7) === month;
+  const invoices = DB.invoices.filter((invoice) => inMonth(invoice.date));
+  const sales = round2(sum(invoices.map(invoiceTotal)));
+
+  let cogs = 0;
+  for (const invoice of invoices) {
+    for (const row of invoice.lines) {
+      cogs += n(row.base) * avgCost(row.itemId);
+    }
+  }
+  cogs = round2(cogs);
+
+  const expenses = round2(sum(DB.expenses.filter((expense) => inMonth(expense.date)).map((expense) => n(expense.amount))));
+  const gross = round2(sales - cogs);
+
+  return {
+    month,
+    invoices,
+    sales,
+    cogs,
+    gross,
+    expenses,
+    net: round2(gross - expenses),
+  };
+}
+
+// آخر شهور للعرض في تقرير الأرباح
+function recentMonths(count) {
+  const months = [];
+  const date = new Date();
+  for (let index = 0; index < (count || 6); index += 1) {
+    months.push(isoOf(date).slice(0, 7));
+    date.setMonth(date.getMonth() - 1);
+  }
+  return months;
+}
+
 /* ---------- demo.js ---------- */
 /*
   demo.js — بيانات تجريبية للعرض.
@@ -850,17 +1213,46 @@ function demoData() {
     });
   });
 
-  // حركة مخزن داخلة (بضاعة من المورد)
-  const buy = (back, itemIndex, quantity, unitCost, ref) => {
-    db.moves.push({
-      id: uid('mov'),
-      date: dayShift(today(), -back),
-      itemId: db.items[itemIndex].id,
-      kind: 'in',
-      qty: quantity,
-      price: unitCost,
-      ref: ref || '',
+  // الموردين
+  const suppliers = [
+    ['S-01', 'مورد الفاكهة — سوق العبور', '0100 777 8899', 'العبور', 0],
+    ['S-02', 'شركة الواحة للاستيراد', '0100 888 9900', 'الإسكندرية', 0],
+  ];
+
+  suppliers.forEach((row) => {
+    db.suppliers.push({
+      id: uid('sup'),
+      code: row[0],
+      name: row[1],
+      phone: row[2],
+      area: row[3],
+      opening: row[4],
       note: '',
+    });
+  });
+
+  // فاتورة مشتريات: بتزود المخزن وبتسجل مستحق للمورد
+  const buy = (back, itemIndex, quantity, unitCost, ref) => {
+    const item = db.items[itemIndex];
+    db.purchases.push({
+      id: uid('pur'),
+      no: 'PUR-' + String(db.settings.nextPurchaseNo++).padStart(4, '0'),
+      date: dayShift(today(), -back),
+      supplierId: db.suppliers[itemIndex % 2].id,
+      lines: [{
+        itemId: item.id,
+        name: item.name,
+        qty: quantity,
+        unit: 'base',
+        base: quantity,
+        price: unitCost,
+        total: round2(quantity * unitCost),
+      }],
+      shipping: 0,
+      discount: 0,
+      paid: round2(quantity * unitCost * 0.5),
+      method: 'كاش',
+      note: ref || '',
       created: new Date().toISOString(),
     });
   };
@@ -949,6 +1341,25 @@ function demoData() {
   collect(5, thirteenth, round2(invoiceTotal(thirteenth) * 0.5), 'كاش');
   collect(0, second, round2(invoiceTotal(second) * 0.2), 'إنستا باي');
 
+  // مصاريف الشهر
+  [
+    ['بنزين', 850, 3, 'كاش'],
+    ['مرتبات', 2000, 5, 'تحويل بنكي'],
+    ['كهرباء ومياه', 420, 8, 'كاش'],
+    ['تغليف', 300, 6, 'كاش'],
+    ['صيانة', 750, 10, 'كاش'],
+  ].forEach((row) => {
+    db.expenses.push({
+      id: uid('exp'),
+      date: dayShift(today(), -row[2]),
+      category: row[0],
+      amount: row[1],
+      method: row[3],
+      note: '',
+      created: new Date().toISOString(),
+    });
+  });
+
   return db;
 }
 
@@ -988,12 +1399,17 @@ window.Screens.dashboard = {
       kpi('تحصيلات النهاردة', money(report.collected), 'فلوس دخلت النهاردة') +
       kpi('عند العملاء', money(debts), 'آجل لسه ما اتحصلش') +
       kpi('قيمة المخزن', money(stockValue()), 'بالتكلفة') +
+      kpi('الفلوس في الخزنة', money(totalCash()), 'كاش + بنك + محافظ') +
+      kpi('عند الموردين', money(totalSupplierDebt()), 'مستحق لسه ما اتدفعش') +
+      kpi('ربح الشهر', money(monthStats(today().slice(0, 7)).net), 'صافي بعد المصاريف') +
     '</div>';
 
     html += card('ابدأ من هنا',
       '<div class="actions">' +
         '<button class="btn" type="button" onclick="App.go(\'sale\')">فاتورة بيع</button>' +
         '<button class="btn ghost" type="button" onclick="App.openPayment()">تحصيل من عميل</button>' +
+        '<button class="btn ghost" type="button" onclick="App.go(\'purchase\')">فاتورة مشتريات</button>' +
+        '<button class="btn ghost" type="button" onclick="App.openExpense()">مصروف</button>' +
         '<button class="btn ghost" type="button" onclick="App.go(\'warehouse\')">المخزن</button>' +
         '<button class="btn ghost" type="button" onclick="App.go(\'reports\')">تقرير اليوم</button>' +
       '</div>',
@@ -1075,7 +1491,7 @@ window.Screens.warehouse = {
 
     html += card('حركة المخزن',
       '<div class="actions">' +
-        '<button class="btn" type="button" onclick="App.openPurchase()">بضاعة داخلة</button>' +
+        '<button class="btn" type="button" onclick="App.go(\'purchase\')">فاتورة مشتريات</button>' +
         '<button class="btn ghost" type="button" onclick="App.openAdjust()">تسوية جرد</button>' +
         '<button class="btn ghost" type="button" onclick="App.openItemForm()">صنف جديد</button>' +
       '</div>' +
@@ -1641,6 +2057,462 @@ window.Screens.settings = {
   },
 };
 
+/* ---------- المشتريات ---------- */
+window.Screens.purchases = {
+  title: 'المشتريات',
+  group: 'المشتريات',
+
+  render() {
+    const month = today().slice(0, 7);
+    const purchases = DB.purchases.slice().sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
+    const monthRows = purchases.filter((purchase) => String(purchase.date).slice(0, 7) === month);
+    const monthValue = round2(sum(monthRows.map(purchaseTotal)));
+
+    let html = '';
+
+    html += '<div class="kpis">' +
+      kpi('مشتريات الشهر', money(monthValue), monthRows.length + ' فاتورة', 'brand') +
+      kpi('مستحق للموردين', money(totalSupplierDebt()), 'لسه ما اتدفعش') +
+    '</div>';
+
+    html += card('فواتير المشتريات',
+      '<div class="between" style="margin-bottom:10px">' +
+        '<div class="searchbar" style="flex:1 1 180px"><input type="search" placeholder="رقم الفاتورة أو اسم المورد" oninput="App.filterRows(this)"></div>' +
+        '<button class="btn" type="button" onclick="App.go(\'purchase\')">فاتورة مشتريات</button>' +
+      '</div>' +
+      table(
+        ['الفاتورة', 'التاريخ', 'المورد', 'الإجمالي', 'المدفوع', 'المتبقي'],
+        purchases.map((purchase) => ({
+          click: 'purchase:' + purchase.id,
+          cells: [
+            '<span class="num">' + esc(purchase.no) + '</span>',
+            esc(purchase.date),
+            esc(supplierName(purchase.supplierId)),
+            '<span class="num">' + money(purchaseTotal(purchase)) + '</span>',
+            '<span class="num">' + money(purchasePaid(purchase)) + '</span>',
+            purchaseRemaining(purchase) > 0
+              ? '<span class="num neg">' + money(purchaseRemaining(purchase)) + '</span>'
+              : '<span class="tag ok">مسددة</span>',
+          ],
+        })),
+        { hideOnPhone: [1, 4], empty: 'مفيش مشتريات لسه — اضغط «فاتورة مشتريات»' }
+      ),
+      purchases.length + ' فاتورة');
+
+    return html;
+  },
+};
+
+/* ---------- فاتورة مشتريات جديدة ---------- */
+window.Screens.purchase = {
+  title: 'فاتورة مشتريات',
+  group: 'المشتريات',
+  hidden: true,
+
+  render() {
+    if (!DB.items.length) {
+      return card('محتاج أصناف الأول',
+        notice('قبل ما تسجل مشتريات، لازم يكون عندك أصناف.', 'warn') +
+        '<div class="actions" style="margin-top:10px"><button class="btn" type="button" onclick="App.openItemForm()">أضف صنف</button></div>');
+    }
+
+    const suppliers = DB.suppliers.slice().sort((a, b) => String(a.name).localeCompare(String(b.name), 'ar'));
+
+    return card('فاتورة مشتريات جديدة',
+      '<div class="form-grid">' +
+        field('المورد',
+          '<select name="supplierId">' +
+          options(suppliers.map((supplier) => ({ value: supplier.id, label: supplier.name + ' — ' + supplier.code })), '', 'اختار المورد') +
+          '</select>', 'wide') +
+        field('التاريخ', '<input type="date" name="date" value="' + today() + '">') +
+        field('طريقة الدفع', '<select name="method">' + options(paymentMethods().map((method) => ({ value: method, label: method }))) + '</select>') +
+      '</div>' +
+      '<div class="card-sub">البنود</div>' +
+      '<div class="lines" id="purLines"></div>' +
+      '<div class="actions" style="margin-top:10px"><button class="btn ghost small" type="button" onclick="App.addPurchaseLine()">+ بند جديد</button></div>' +
+      '<div class="hr"></div>' +
+      '<div class="form-grid">' +
+        field('الشحن', '<input type="number" step="0.01" min="0" inputmode="decimal" name="shipping" value="0" oninput="App.recalcPurchase()">') +
+        field('خصم', '<input type="number" step="0.01" min="0" inputmode="decimal" name="discount" value="0" oninput="App.recalcPurchase()">') +
+        field('مدفوع للمورد دلوقتي', '<input type="number" step="0.01" min="0" inputmode="decimal" name="paid" value="0" oninput="App.recalcPurchase()">') +
+        field('ملاحظات', '<input type="text" name="note" placeholder="رقم فاتورة المورد مثلًا">') +
+      '</div>' +
+      '<div class="rows narrow" style="margin-top:12px">' +
+        line('إجمالي البنود', '<span class="num" id="purLinesTotal">0.00</span>') +
+        line('الشحن', '<span class="num" id="purShip">0.00</span>') +
+        line('خصم', '<span class="num" id="purDisc">0.00</span>') +
+        line('الإجمالي', '<span class="num" id="purTotal">0.00</span>', 'total') +
+        line('المدفوع', '<span class="num" id="purPaidView">0.00</span>') +
+        line('الباقي على المورد', '<span class="num" id="purRemaining">0.00</span>') +
+      '</div>' +
+      '<div class="card-foot"><span class="small-note">الكمية بالوحدة الأساسية للصنف، وبتزود المخزن أول ما تحفظ.</span>' +
+      '<div class="actions">' +
+        '<button class="btn" type="button" onclick="App.savePurchaseDoc()">حفظ الفاتورة</button>' +
+        '<button class="btn ghost" type="button" onclick="App.go(\'purchases\')">رجوع</button>' +
+      '</div></div>',
+      'رقم الفاتورة <span class="num">' + esc(nextPurchaseNo()) + '</span>');
+  },
+
+  after() { App.initPurchase(); },
+};
+
+/* ---------- الموردين ---------- */
+window.Screens.suppliers = {
+  title: 'الموردين',
+  group: 'المشتريات',
+
+  render() {
+    const suppliers = DB.suppliers.slice().sort((a, b) => supplierBalance(b.id) - supplierBalance(a.id));
+    const withDebt = suppliers.filter((supplier) => supplierBalance(supplier.id) > 0).length;
+
+    let html = '';
+
+    html += '<div class="kpis">' +
+      kpi('إجمالي اللي للموردين', money(totalSupplierDebt()), 'مستحق لسه ما اتدفعش', 'brand') +
+      kpi('موردين عليهم فلوس', String(withDebt), 'من ' + DB.suppliers.length + ' مورد') +
+    '</div>';
+
+    html += card('الموردين',
+      '<div class="between" style="margin-bottom:10px">' +
+        '<div class="searchbar" style="flex:1 1 180px"><input type="search" placeholder="دور على مورد" oninput="App.filterRows(this)"></div>' +
+        '<button class="btn" type="button" onclick="App.openSupplierForm()">مورد جديد</button>' +
+      '</div>' +
+      table(
+        ['الكود', 'المورد', 'التليفون', 'الرصيد'],
+        suppliers.map((supplier) => {
+          const balance = supplierBalance(supplier.id);
+          return {
+            click: 'supplier:' + supplier.id,
+            cells: [
+              '<span class="num muted">' + esc(supplier.code) + '</span>',
+              '<b>' + esc(supplier.name) + '</b>',
+              '<span class="num">' + esc(supplier.phone || '—') + '</span>',
+              balance > 0
+                ? '<span class="num neg">' + money(balance) + '</span>'
+                : '<span class="num muted">' + money(balance) + '</span>',
+            ],
+          };
+        }),
+        { hideOnPhone: [0, 2], empty: 'مفيش موردين لسه — اضغط «مورد جديد»' }
+      ),
+      DB.suppliers.length + ' مورد');
+
+    return html;
+  },
+};
+
+/* ---------- حساب مورد ---------- */
+window.Screens.supplier = {
+  title: 'حساب مورد',
+  group: 'المشتريات',
+  hidden: true,
+
+  render(id) {
+    const supplier = supplierById(id);
+    if (!supplier) return card('المورد مش موجود', notice('ارجع لقايمة الموردين.', 'bad'));
+
+    const purchases = DB.purchases
+      .filter((purchase) => purchase.supplierId === id)
+      .sort((a, b) => (a.date < b.date ? 1 : -1));
+    const payments = DB.supplierPayments
+      .filter((payment) => payment.supplierId === id)
+      .sort((a, b) => (a.date < b.date ? 1 : -1));
+
+    const bought = round2(sum(purchases.map(purchaseTotal)));
+    const paid = round2(sum(purchases.map((purchase) => n(purchase.paid))) + sum(payments.map((payment) => n(payment.amount))));
+    const balance = supplierBalance(id);
+
+    let html = '';
+
+    html += '<div class="kpis">' +
+      kpi('الرصيد له', money(balance), balance > 0 ? 'لسه ما اتدفعش' : 'مسدد', 'brand') +
+      kpi('إجمالي المشتريات', money(bought), purchases.length + ' فاتورة') +
+      kpi('إجمالي المدفوع', money(paid), 'منهم ' + payments.length + ' دفعة') +
+    '</div>';
+
+    html += card(supplier.name,
+      '<div class="strip">' +
+        '<div><div class="k">الكود</div><div class="v num">' + esc(supplier.code) + '</div></div>' +
+        '<div><div class="k">التليفون</div><div class="v num">' + esc(supplier.phone || '—') + '</div></div>' +
+        '<div><div class="k">المنطقة</div><div class="v">' + esc(supplier.area || '—') + '</div></div>' +
+        '<div><div class="k">رصيد افتتاحي</div><div class="v num">' + money(supplier.opening) + '</div></div>' +
+      '</div>' +
+      '<div class="card-foot"><div class="actions">' +
+        '<button class="btn" type="button" onclick="App.openSupplierPayment(\'' + supplier.id + '\')">دفعة للمورد</button>' +
+        '<button class="btn ghost" type="button" onclick="App.go(\'supplierStatement\', \'' + supplier.id + '\')">كشف حساب</button>' +
+        '<button class="btn ghost" type="button" onclick="App.printSupplierStatement(\'' + supplier.id + '\')">طباعة الكشف</button>' +
+        '<button class="btn ghost" type="button" onclick="App.openSupplierForm(\'' + supplier.id + '\')">تعديل</button>' +
+      '</div></div>');
+
+    html += card('فواتير المشتريات',
+      table(
+        ['الفاتورة', 'التاريخ', 'الإجمالي', 'المدفوع', 'المتبقي'],
+        purchases.map((purchase) => ({
+          click: 'purchase:' + purchase.id,
+          cells: [
+            '<span class="num">' + esc(purchase.no) + '</span>',
+            esc(purchase.date),
+            '<span class="num">' + money(purchaseTotal(purchase)) + '</span>',
+            '<span class="num">' + money(purchasePaid(purchase)) + '</span>',
+            purchaseRemaining(purchase) > 0
+              ? '<span class="num neg">' + money(purchaseRemaining(purchase)) + '</span>'
+              : '<span class="tag ok">مسددة</span>',
+          ],
+        })),
+        { hideOnPhone: [1], empty: 'مفيش مشتريات من المورد ده' }
+      ),
+      purchases.length + ' فاتورة');
+
+    html += card('الدفعات',
+      table(
+        ['التاريخ', 'الطريقة', 'على فاتورة', 'المبلغ'],
+        payments.map((payment) => {
+          const purchase = payment.purchaseId ? DB.purchases.find((entry) => entry.id === payment.purchaseId) : null;
+          return [
+            esc(payment.date),
+            esc(payment.method || ''),
+            purchase ? '<span class="num">' + esc(purchase.no) + '</span>' : 'على الحساب',
+            '<span class="num">' + money(payment.amount) + '</span>',
+          ];
+        }),
+        { empty: 'مفيش دفعات للمورد ده' }
+      ),
+      'المدفوع ' + money(paid));
+
+    return html;
+  },
+};
+
+/* ---------- كشف حساب مورد ---------- */
+window.Screens.supplierStatement = {
+  title: 'كشف حساب مورد',
+  group: 'المشتريات',
+  hidden: true,
+
+  render(id) {
+    const supplier = supplierById(id);
+    if (!supplier) return card('المورد مش موجود', notice('ارجع لقايمة الموردين.', 'bad'));
+
+    const sheet = supplierStatement(id);
+
+    return card('كشف حساب — ' + supplier.name,
+      '<div class="strip">' +
+        '<div><div class="k">رصيد افتتاحي</div><div class="v num">' + money(sheet.opening) + '</div></div>' +
+        '<div><div class="k">عدد الحركات</div><div class="v num">' + sheet.rows.length + '</div></div>' +
+        '<div><div class="k">الرصيد الحالي</div><div class="v num">' + money(sheet.closing) + '</div></div>' +
+        '<div><div class="k">الحالة</div><div class="v">' + (sheet.closing > 0 ? 'ليه عندنا' : 'مسدد') + '</div></div>' +
+      '</div>' +
+      '<div style="margin-top:12px">' +
+      table(['التاريخ', 'البيان', 'تفاصيل', 'عليه', 'له', 'الرصيد'],
+        sheet.rows.map((row) => [
+          esc(row.date),
+          esc(row.label),
+          esc(row.detail || ''),
+          row.debit ? '<span class="num">' + money(row.debit) + '</span>' : '<span class="muted">—</span>',
+          row.credit ? '<span class="num">' + money(row.credit) + '</span>' : '<span class="muted">—</span>',
+          '<span class="num">' + money(row.balance) + '</span>',
+        ]),
+        { hideOnPhone: [2], empty: 'مفيش حركات على المورد ده' }) +
+      '</div>' +
+      '<div class="card-foot"><div class="actions">' +
+        '<button class="btn" type="button" onclick="App.printSupplierStatement(\'' + supplier.id + '\')">طباعة / PDF</button>' +
+        '<button class="btn ghost" type="button" onclick="App.openSupplierPayment(\'' + supplier.id + '\')">دفعة</button>' +
+        '<button class="btn ghost" type="button" onclick="App.go(\'supplier\', \'' + supplier.id + '\')">رجوع</button>' +
+      '</div></div>');
+  },
+};
+
+/* ---------- المصاريف ---------- */
+window.Screens.expenses = {
+  title: 'المصاريف',
+  group: 'الحسابات',
+
+  render() {
+    const month = today().slice(0, 7);
+    const rows = DB.expenses.slice().sort((a, b) => (a.date < b.date ? 1 : -1));
+    const monthRows = rows.filter((expense) => String(expense.date).slice(0, 7) === month);
+    const monthTotal = round2(sum(monthRows.map((expense) => n(expense.amount))));
+
+    const byCategory = {};
+    monthRows.forEach((expense) => {
+      const key = expense.category || 'أخرى';
+      byCategory[key] = round2((byCategory[key] || 0) + n(expense.amount));
+    });
+
+    let html = '';
+
+    html += '<div class="kpis">' +
+      kpi('مصاريف الشهر', money(monthTotal), monthRows.length + ' بند', 'brand') +
+      kpi('كل المصاريف', money(round2(sum(rows.map((expense) => n(expense.amount))))), rows.length + ' بند') +
+    '</div>';
+
+    html += card('مصروف جديد',
+      '<div class="actions"><button class="btn" type="button" onclick="App.openExpense()">سجّل مصروف</button></div>' +
+      '<p class="small-note" style="margin-top:10px">المصروف بينزل من الخزنة على طريقة الدفع اللي تختارها، وبيتخصم من ربح الشهر.</p>');
+
+    const categories = Object.keys(byCategory);
+    if (categories.length) {
+      html += card('مصاريف الشهر بالبند',
+        '<div class="rows narrow">' +
+        categories.map((category) => line(category, money(byCategory[category]))).join('') +
+        line('الإجمالي', money(monthTotal), 'total') + '</div>');
+    }
+
+    html += card('كل المصاريف',
+      table(
+        ['التاريخ', 'البند', 'الطريقة', 'المبلغ', 'ملاحظات'],
+        rows.map((expense) => ({
+          cells: [
+            esc(expense.date),
+            esc(expense.category || ''),
+            esc(expense.method || ''),
+            '<span class="num">' + money(expense.amount) + '</span>',
+            esc(expense.note || ''),
+          ],
+        })),
+        { hideOnPhone: [2, 4], empty: 'مفيش مصاريف لسه' }
+      ),
+      rows.length + ' بند');
+
+    return html;
+  },
+};
+
+/* ---------- الخزنة ---------- */
+window.Screens.cash = {
+  title: 'الخزنة',
+  group: 'الحسابات',
+
+  render() {
+    const methods = paymentMethods();
+    const total = totalCash();
+
+    let html = '';
+
+    html += '<div class="kpis">' +
+      kpi('إجمالي الفلوس', money(total), 'في كل الطرق', 'brand') +
+      kpi('عدد الطرق', String(methods.filter((method) => methodBalance(method) !== 0).length), 'طرق فيها رصيد') +
+    '</div>';
+
+    html += card('فلوسك فين',
+      '<div class="table-wrap"><table class="table"><thead><tr>' +
+        '<th>الطريقة</th><th>رصيد افتتاحي</th><th>داخل</th><th>خارج</th><th>الرصيد</th>' +
+      '</tr></thead><tbody>' +
+      methods.map((method) => {
+        const flow = methodFlow(method, null, null);
+        return '<tr><td>' + esc(method) + '</td>' +
+          '<td><span class="num">' + money(cashOpening(method)) + '</span></td>' +
+          '<td><span class="num pos">' + money(flow.inflow) + '</span></td>' +
+          '<td><span class="num neg">' + money(flow.outflow) + '</span></td>' +
+          '<td><b class="num">' + money(methodBalance(method)) + '</b></td></tr>';
+      }).join('') +
+      '</tbody><tfoot><tr><td>الإجمالي</td><td></td><td></td><td></td><td class="num">' + money(total) + '</td></tr></tfoot></table></div>' +
+      '<div class="card-foot"><span class="small-note">الرصيد الافتتاحي بتكتبه مرة واحدة من الإعدادات.</span>' +
+      '<button class="btn ghost small" type="button" onclick="App.openCashOpening()">ظبط الأرصدة الافتتاحية</button></div>');
+
+    // آخر الحركات المالية
+    const movements = [];
+    DB.invoices.forEach((invoice) => {
+      if (invoice.kind !== 'cash') return;
+      movements.push({ date: invoice.date, label: 'فاتورة بيع ' + invoice.no, method: invoice.method || 'كاش', in: invoiceTotal(invoice), out: 0 });
+    });
+    DB.payments.forEach((payment) => {
+      movements.push({ date: payment.date, label: 'تحصيل من ' + custName(payment.customerId), method: payment.method || 'كاش', in: n(payment.amount), out: 0 });
+    });
+    DB.purchases.forEach((purchase) => {
+      if (n(purchase.paid) <= 0) return;
+      movements.push({ date: purchase.date, label: 'مشتريات ' + purchase.no, method: purchase.method || 'كاش', in: 0, out: n(purchase.paid) });
+    });
+    DB.supplierPayments.forEach((payment) => {
+      movements.push({ date: payment.date, label: 'دفعة لمورد ' + supplierName(payment.supplierId), method: payment.method || 'كاش', in: 0, out: n(payment.amount) });
+    });
+    DB.expenses.forEach((expense) => {
+      movements.push({ date: expense.date, label: 'مصروف ' + (expense.category || ''), method: expense.method || 'كاش', in: 0, out: n(expense.amount) });
+    });
+
+    movements.sort((a, b) => (a.date < b.date ? 1 : -1));
+
+    html += card('آخر الحركات',
+      table(
+        ['التاريخ', 'الحركة', 'الطريقة', 'داخل', 'خارج'],
+        movements.slice(0, 40).map((movement) => ({
+          cells: [
+            esc(movement.date),
+            esc(movement.label),
+            esc(movement.method),
+            movement.in ? '<span class="num pos">' + money(movement.in) + '</span>' : '<span class="muted">—</span>',
+            movement.out ? '<span class="num neg">' + money(movement.out) + '</span>' : '<span class="muted">—</span>',
+          ],
+        })),
+        { hideOnPhone: [2], empty: 'مفيش حركات فلوس لسه' }
+      ),
+      'آخر 40 حركة');
+
+    return html;
+  },
+};
+
+/* ---------- الأرباح ---------- */
+window.Screens.profit = {
+  title: 'الأرباح',
+  group: 'الحسابات',
+
+  render(month) {
+    const current = month || today().slice(0, 7);
+    const stats = monthStats(current);
+    const months = recentMonths(6);
+
+    let html = '';
+
+    html += card('تقرير شهر',
+      '<div class="between">' +
+        '<div class="field" style="flex:1 1 160px"><label>الشهر</label>' +
+          '<input type="month" value="' + esc(current) + '" onchange="App.go(\'profit\', this.value)"></div>' +
+        '<div class="actions"><button class="btn" type="button" onclick="App.printProfit(\'' + esc(current) + '\')">طباعة التقرير</button></div>' +
+      '</div>');
+
+    html += '<div class="kpis">' +
+      kpi('المبيعات', money(stats.sales), stats.invoices.length + ' فاتورة', 'brand') +
+      kpi('تكلفة البضاعة', money(stats.cogs), 'بمتوسط التكلفة') +
+      kpi('الربح الإجمالي', money(stats.gross), 'مبيعات − تكلفة') +
+      kpi('صافي الربح', money(stats.net), 'بعد المصاريف ' + money(stats.expenses)) +
+    '</div>';
+
+    html += card('من المبيعات للصافي',
+      '<div class="rows narrow">' +
+        line('المبيعات', money(stats.sales)) +
+        line('تكلفة البضاعة المباعة', '− ' + money(stats.cogs)) +
+        line('الربح الإجمالي', money(stats.gross), 'total') +
+        line('المصاريف', '− ' + money(stats.expenses)) +
+        line('صافي الربح', money(stats.net), 'total') +
+      '</div>',
+      'نسبة الربح ' + (stats.sales > 0 ? Math.round((stats.gross / stats.sales) * 100) + '%' : '—'));
+
+    html += card('آخر ٦ شهور',
+      table(
+        ['الشهر', 'المبيعات', 'التكلفة', 'الربح الإجمالي', 'المصاريف', 'الصافي'],
+        months.map((entry) => {
+          const row = monthStats(entry);
+          return {
+            cells: [
+              '<span class="num">' + esc(entry) + '</span>',
+              '<span class="num">' + money(row.sales) + '</span>',
+              '<span class="num">' + money(row.cogs) + '</span>',
+              '<span class="num">' + money(row.gross) + '</span>',
+              '<span class="num">' + money(row.expenses) + '</span>',
+              row.net >= 0
+                ? '<span class="num pos">' + money(row.net) + '</span>'
+                : '<span class="num neg">' + money(row.net) + '</span>',
+            ],
+          };
+        }),
+        { hideOnPhone: [2, 3, 4] }
+      ));
+
+    return html;
+  },
+};
+
 /* ---------- app.js ---------- */
 /*
   app.js — التنقل، والأزرار، وكل الأوامر.
@@ -1655,9 +2527,17 @@ const NAV = [
   { id: 'sale', title: 'فاتورة بيع', group: 'الشغل اليومي', hidden: true },
   { id: 'warehouse', title: 'المخزن', group: 'الشغل اليومي' },
   { id: 'customers', title: 'العملاء', group: 'الحسابات' },
+  { id: 'purchases', title: 'المشتريات', group: 'المشتريات' },
+  { id: 'purchase', title: 'فاتورة مشتريات', group: 'المشتريات', hidden: true },
+  { id: 'suppliers', title: 'الموردين', group: 'المشتريات' },
+  { id: 'supplier', title: 'حساب مورد', group: 'المشتريات', hidden: true },
+  { id: 'supplierStatement', title: 'كشف حساب مورد', group: 'المشتريات', hidden: true },
   { id: 'customer', title: 'حساب عميل', group: 'الحسابات', hidden: true },
   { id: 'statement', title: 'كشف حساب', group: 'الحسابات', hidden: true },
   { id: 'payments', title: 'التحصيل', group: 'الحسابات' },
+  { id: 'expenses', title: 'المصاريف', group: 'الحسابات' },
+  { id: 'cash', title: 'الخزنة', group: 'الحسابات' },
+  { id: 'profit', title: 'الأرباح', group: 'الحسابات' },
   { id: 'reports', title: 'التقارير', group: 'الحسابات' },
   { id: 'settings', title: 'الإعدادات', group: 'النظام' },
 ];
@@ -2502,6 +3382,492 @@ const App = {
     }));
   },
 
+  // ---------- الموردين ----------
+  openSupplierForm(id) {
+    const supplier = id ? supplierById(id) : null;
+
+    openModal(supplier ? 'تعديل مورد' : 'مورد جديد',
+      '<div class="form-grid">' +
+        field('اسم المورد', '<input type="text" name="name" value="' + esc(supplier ? supplier.name : '') + '">', 'wide') +
+        field('الكود', '<input type="text" name="code" value="' + esc(supplier ? supplier.code : nextSupplierCode()) + '">') +
+        field('التليفون', '<input type="tel" name="phone" value="' + esc(supplier ? supplier.phone : '') + '">') +
+        field('المنطقة', '<input type="text" name="area" value="' + esc(supplier ? supplier.area : '') + '">') +
+        (supplier ? '' : field('رصيد افتتاحي', '<input type="number" step="0.01" inputmode="decimal" name="opening" value="0">')) +
+        field('ملاحظات', '<input type="text" name="note" value="' + esc(supplier ? supplier.note : '') + '">', 'wide') +
+      '</div>' +
+      (supplier ? '<div class="hr"></div><button class="btn ghost small" type="button" onclick="App.deleteSupplier(\'' + supplier.id + '\')">امسح المورد</button>' : ''),
+      '<button class="btn" type="button" onclick="App.saveSupplier(\'' + (supplier ? supplier.id : '') + '\')">حفظ</button>' +
+      '<button class="btn ghost" type="button" onclick="App.closeModal()">إلغاء</button>');
+  },
+
+  saveSupplier(id) {
+    const box = document.getElementById('modal');
+    const name = inputValue(box, 'name');
+    if (!name) { toast('اكتب اسم المورد', 'bad'); return; }
+
+    const supplier = saveSupplier({
+      name: name,
+      code: inputValue(box, 'code'),
+      phone: inputValue(box, 'phone'),
+      area: inputValue(box, 'area'),
+      opening: inputNumber(box, 'opening'),
+      note: inputValue(box, 'note'),
+    }, id || null);
+
+    App.closeModal();
+    toast('اتحفظ المورد');
+    if (id) route();
+    else App.go('supplier', supplier.id);
+  },
+
+  deleteSupplier(id) {
+    const result = deleteSupplier(id);
+    if (!result.ok) { toast(result.reason, 'bad'); return; }
+    App.closeModal();
+    toast('اتمسح المورد');
+    App.go('suppliers');
+  },
+
+  openSupplierPayment(supplierId, purchaseId) {
+    if (!DB.suppliers.length) { toast('ضيف مورد الأول', 'bad'); return; }
+    const suppliers = DB.suppliers.slice().sort((a, b) => String(a.name).localeCompare(String(b.name), 'ar'));
+
+    openModal('دفعة لمورد',
+      '<div class="form-grid">' +
+        field('المورد', '<select name="supplierId" onchange="App.supplierPurchases(this.value)">' +
+          options(suppliers.map((supplier) => ({ value: supplier.id, label: supplier.name + ' — له ' + money(supplierBalance(supplier.id)) })), supplierId || '', 'اختار المورد') +
+          '</select>', 'wide') +
+        field('المبلغ', '<input type="number" step="0.01" min="0" inputmode="decimal" name="amount" value="">') +
+        field('طريقة الدفع', '<select name="method">' + options(paymentMethods().map((method) => ({ value: method, label: method }))) + '</select>') +
+        field('التاريخ', '<input type="date" name="date" value="' + today() + '">') +
+        field('على فاتورة', '<select name="purchaseId"></select>', 'wide') +
+        field('ملاحظات', '<input type="text" name="note" value="">', 'wide') +
+      '</div>',
+      '<button class="btn" type="button" onclick="App.saveSupplierPayment()">حفظ الدفعة</button>' +
+      '<button class="btn ghost" type="button" onclick="App.closeModal()">إلغاء</button>');
+
+    App.supplierPurchases(supplierId || '', purchaseId || '');
+  },
+
+  supplierPurchases(supplierId, keepId) {
+    const box = document.getElementById('modal');
+    const select = box ? box.querySelector('[name="purchaseId"]') : null;
+    if (!select) return;
+
+    const open = supplierId
+      ? DB.purchases.filter((purchase) => purchase.supplierId === supplierId && purchaseRemaining(purchase) > 0)
+      : [];
+
+    select.innerHTML = '<option value="">على الحساب</option>' +
+      open.map((purchase) => '<option value="' + purchase.id + '"' + (purchase.id === keepId ? ' selected' : '') + '>' +
+        esc(purchase.no + ' — متبقي ' + money(purchaseRemaining(purchase))) + '</option>').join('');
+  },
+
+  saveSupplierPayment() {
+    const box = document.getElementById('modal');
+    const supplierId = inputValue(box, 'supplierId');
+    const amount = inputNumber(box, 'amount');
+    if (!supplierId) { toast('اختار المورد', 'bad'); return; }
+    if (amount <= 0) { toast('اكتب مبلغ أكبر من صفر', 'bad'); return; }
+
+    addSupplierPayment({
+      supplierId: supplierId,
+      amount: amount,
+      purchaseId: inputValue(box, 'purchaseId'),
+      method: inputValue(box, 'method'),
+      date: inputValue(box, 'date'),
+      note: inputValue(box, 'note'),
+    });
+
+    App.closeModal();
+    toast('اتسجلت دفعة ' + money(amount));
+    route();
+  },
+
+  // ---------- المشتريات ----------
+  openPurchase() { App.go('purchase'); },
+
+  initPurchase() {
+    const wrap = document.getElementById('purLines');
+    if (!wrap) return;
+    wrap.innerHTML = '';
+    App.addPurchaseLine();
+  },
+
+  addPurchaseLine(itemId) {
+    const wrap = document.getElementById('purLines');
+    if (!wrap) return;
+    const items = DB.items.slice().sort((a, b) => String(a.name).localeCompare(String(b.name), 'ar'));
+
+    const row = document.createElement('div');
+    row.className = 'line-row pur';
+
+    const nameField = document.createElement('div');
+    nameField.className = 'field f-name';
+    nameField.innerHTML = '<label>الصنف</label><select data-f="item">' +
+      options(items.map((item) => ({ value: item.id, label: item.name + ' (' + item.unit + ')' })), itemId || '', 'اختار الصنف') +
+      '</select>';
+
+    const qtyField = document.createElement('div');
+    qtyField.className = 'field f-qty';
+    qtyField.innerHTML = '<label>الكمية</label><input data-f="qty" type="number" step="0.01" min="0" inputmode="decimal" value="">';
+
+    const priceField = document.createElement('div');
+    priceField.className = 'field f-price';
+    priceField.innerHTML = '<label>سعر الوحدة</label><input data-f="price" type="number" step="0.01" min="0" inputmode="decimal" value="">';
+
+    const sumField = document.createElement('div');
+    sumField.className = 'field f-sum';
+    sumField.innerHTML = '<label>الإجمالي</label><div class="line-sum num">0.00</div>';
+
+    const delField = document.createElement('div');
+    delField.className = 'f-del';
+    const delButton = document.createElement('button');
+    delButton.type = 'button';
+    delButton.className = 'icon-btn';
+    delButton.textContent = '×';
+    delButton.onclick = function () { row.remove(); App.recalcPurchase(); };
+    delField.appendChild(delButton);
+
+    row.appendChild(nameField);
+    row.appendChild(qtyField);
+    row.appendChild(priceField);
+    row.appendChild(sumField);
+    row.appendChild(delField);
+    wrap.appendChild(row);
+
+    const itemSelect = row.querySelector('[data-f="item"]');
+    const priceInput = row.querySelector('[data-f="price"]');
+
+    itemSelect.addEventListener('change', function () {
+      const item = itemById(itemSelect.value);
+      priceInput.value = item ? (n(item.cost) || '') : '';
+      App.recalcPurchase();
+    });
+    row.querySelector('[data-f="qty"]').addEventListener('input', function () { App.recalcPurchase(); });
+    priceInput.addEventListener('input', function () { App.recalcPurchase(); });
+
+    if (itemId) {
+      itemSelect.value = itemId;
+      const item = itemById(itemId);
+      priceInput.value = item ? (n(item.cost) || '') : '';
+    }
+
+    App.recalcPurchase();
+    return row;
+  },
+
+  recalcPurchase() {
+    const wrap = document.getElementById('purLines');
+    if (!wrap) return;
+
+    let linesTotal = 0;
+    wrap.querySelectorAll('.line-row').forEach((row) => {
+      const quantity = n(row.querySelector('[data-f="qty"]').value);
+      const price = n(row.querySelector('[data-f="price"]').value);
+      const lineTotal = round2(quantity * price);
+      row.querySelector('.line-sum').textContent = money(lineTotal);
+      linesTotal += lineTotal;
+    });
+
+    const root = document.getElementById('view');
+    const shipping = inputNumber(root, 'shipping');
+    const discount = inputNumber(root, 'discount');
+    const paid = inputNumber(root, 'paid');
+    const total = round2(linesTotal + shipping - discount);
+
+    setText('purLinesTotal', money(linesTotal));
+    setText('purShip', money(shipping));
+    setText('purDisc', money(discount));
+    setText('purTotal', money(total));
+    setText('purPaidView', money(paid));
+    setText('purRemaining', money(round2(total - paid)));
+  },
+
+  savePurchaseDoc() {
+    const root = document.getElementById('view');
+    const supplierId = inputValue(root, 'supplierId');
+    const lines = [];
+
+    document.querySelectorAll('#purLines .line-row').forEach((row) => {
+      const itemId = row.querySelector('[data-f="item"]').value;
+      const quantity = n(row.querySelector('[data-f="qty"]').value);
+      const price = n(row.querySelector('[data-f="price"]').value);
+      const item = itemById(itemId);
+      if (!itemId || !item || quantity <= 0) return;
+      lines.push({ itemId: itemId, name: item.name, qty: quantity, unit: 'base', base: quantity, price: price });
+    });
+
+    if (!supplierId) { toast('اختار المورد الأول', 'bad'); return; }
+    if (!lines.length) { toast('ضيف بند واحد على الأقل', 'bad'); return; }
+
+    const purchase = addPurchase({
+      supplierId: supplierId,
+      date: inputValue(root, 'date') || today(),
+      method: inputValue(root, 'method'),
+      lines: lines,
+      shipping: inputNumber(root, 'shipping'),
+      discount: inputNumber(root, 'discount'),
+      paid: inputNumber(root, 'paid'),
+      note: inputValue(root, 'note'),
+    });
+
+    toast('اتحفظت فاتورة المشتريات ' + purchase.no);
+    App.go('purchases');
+    setTimeout(function () { App.openPurchaseDoc(purchase.id); }, 120);
+  },
+
+  openPurchaseDoc(id) {
+    const purchase = DB.purchases.find((entry) => entry.id === id);
+    if (!purchase) return;
+
+    const lines = table(
+      ['الصنف', 'الكمية', 'السعر', 'الإجمالي'],
+      purchase.lines.map((row) => [
+        esc(row.name),
+        '<span class="num">' + qty(row.qty) + '</span>',
+        '<span class="num">' + money(row.price) + '</span>',
+        '<span class="num">' + money(row.total) + '</span>',
+      ])
+    );
+
+    openModal('مشتريات ' + purchase.no,
+      '<div class="strip">' +
+        '<div><div class="k">المورد</div><div class="v">' + esc(supplierName(purchase.supplierId)) + '</div></div>' +
+        '<div><div class="k">التاريخ</div><div class="v num">' + esc(purchase.date) + '</div></div>' +
+        '<div><div class="k">الإجمالي</div><div class="v num">' + money(purchaseTotal(purchase)) + '</div></div>' +
+        '<div><div class="k">المتبقي</div><div class="v num">' + money(purchaseRemaining(purchase)) + '</div></div>' +
+      '</div>' +
+      '<div style="margin-top:12px">' + lines + '</div>' +
+      '<div class="rows narrow" style="margin-top:10px">' +
+        line('البنود', money(sum(purchase.lines.map((row) => n(row.total))))) +
+        line('الشحن', money(purchase.shipping)) +
+        (n(purchase.discount) ? line('خصم', money(purchase.discount)) : '') +
+        line('الإجمالي', money(purchaseTotal(purchase)), 'total') +
+        line('المدفوع', money(purchasePaid(purchase))) +
+        line('المتبقي', money(purchaseRemaining(purchase))) +
+      '</div>',
+      '<button class="btn" type="button" onclick="App.printPurchase(\'' + purchase.id + '\')">طباعة</button>' +
+      (purchaseRemaining(purchase) > 0 ? '<button class="btn ghost" type="button" onclick="App.closeModal();App.openSupplierPayment(\'' + purchase.supplierId + '\',\'' + purchase.id + '\')">دفعة</button>' : '') +
+      '<button class="btn ghost" type="button" onclick="App.deletePurchase(\'' + purchase.id + '\')">حذف</button>');
+  },
+
+  deletePurchase(id) {
+    if (!window.confirm('تمسح فاتورة المشتريات؟ الكميات هتخرج من المخزن تاني.')) return;
+    deletePurchase(id);
+    App.closeModal();
+    toast('اتمسحت فاتورة المشتريات');
+    route();
+  },
+
+  printPurchase(id) {
+    const purchase = DB.purchases.find((entry) => entry.id === id);
+    if (!purchase) return;
+    const supplier = supplierById(purchase.supplierId);
+
+    const rows = purchase.lines.map((row, index) =>
+      '<tr><td>' + (index + 1) + '</td><td>' + esc(row.name) + '</td>' +
+      '<td class="num">' + qty(row.qty) + '</td>' +
+      '<td class="num">' + money(row.price) + '</td>' +
+      '<td class="num">' + money(row.total) + '</td></tr>').join('');
+
+    const body =
+      '<div class="print-section">' +
+        '<table class="print-table"><thead><tr><th class="c-idx">#</th><th>الصنف</th>' +
+          '<th class="c-qty">الكمية</th><th class="c-price">السعر</th><th class="c-total">الإجمالي</th>' +
+        '</tr></thead><tbody>' + rows + '</tbody></table>' +
+      '</div>' +
+      '<div class="print-bottom">' +
+        '<div class="print-side">' +
+          '<div class="print-label">ملاحظات</div>' +
+          '<div class="print-notes">' + esc(purchase.note || '') + '</div>' +
+          '<div class="print-signs"><div class="sign"><span>توقيع المورد</span><i></i></div><div class="sign"><span>توقيع المستلم</span><i></i></div></div>' +
+        '</div>' +
+        '<div class="print-totals">' +
+          line('إجمالي البنود', money(sum(purchase.lines.map((row) => n(row.total))))) +
+          line('الشحن', money(purchase.shipping)) +
+          (n(purchase.discount) ? line('خصم', money(purchase.discount)) : '') +
+          line('الإجمالي', money(purchaseTotal(purchase)), 'total') +
+          line('المدفوع', money(purchasePaid(purchase))) +
+          line('المتبقي', money(purchaseRemaining(purchase))) +
+        '</div>' +
+      '</div>';
+
+    openPrint(paper({
+      docAr: 'فاتورة مشتريات',
+      docEn: 'PURCHASE INVOICE',
+      company: DB.settings.company,
+      meta: [
+        { label: 'رقم الفاتورة', value: purchase.no },
+        { label: 'التاريخ', value: purchase.date },
+        { label: 'المورد', value: supplier ? supplier.name : '' },
+        { label: 'طريقة الدفع', value: purchase.method || 'كاش' },
+      ],
+      body: body,
+      footNote: DB.settings.company,
+      footerMark: 'GIANT',
+    }));
+  },
+
+  printSupplierStatement(id) {
+    const supplier = supplierById(id);
+    if (!supplier) return;
+    const sheet = supplierStatement(id);
+
+    const rows = sheet.rows.map((row) =>
+      '<tr><td>' + esc(row.date) + '</td><td>' + esc(row.label) + '</td>' +
+      '<td class="num">' + (row.debit ? money(row.debit) : '') + '</td>' +
+      '<td class="num">' + (row.credit ? money(row.credit) : '') + '</td>' +
+      '<td class="num">' + money(row.balance) + '</td></tr>').join('');
+
+    const body =
+      '<div class="print-section">' +
+        '<table class="print-table"><thead><tr><th>التاريخ</th><th>البيان</th>' +
+          '<th class="c-price">عليه</th><th class="c-price">له</th><th class="c-total">الرصيد</th>' +
+        '</tr></thead><tbody>' + rows + '</tbody></table>' +
+      '</div>' +
+      '<div class="print-bottom">' +
+        '<div class="print-side"><div class="print-label">ملاحظات</div><div class="print-notes"></div>' +
+          '<div class="print-signs"><div class="sign"><span>توقيع المورد</span><i></i></div></div></div>' +
+        '<div class="print-totals">' +
+          line('رصيد افتتاحي', money(sheet.opening)) +
+          line('عدد الحركات', String(sheet.rows.length)) +
+          line('الرصيد الحالي', money(sheet.closing), 'total') +
+        '</div>' +
+      '</div>';
+
+    openPrint(paper({
+      docAr: 'كشف حساب مورد',
+      docEn: 'SUPPLIER STATEMENT',
+      company: DB.settings.company,
+      meta: [
+        { label: 'المورد', value: supplier.name },
+        { label: 'الكود', value: supplier.code },
+        { label: 'التليفون', value: supplier.phone || '—' },
+        { label: 'تاريخ الطباعة', value: today() },
+      ],
+      body: body,
+      footNote: 'رصيد ' + supplier.name + ' حتى ' + today() + ' هو ' + money(sheet.closing) + ' ' + CURRENCY,
+      footerMark: 'GIANT',
+    }));
+  },
+
+  // ---------- المصاريف ----------
+  openExpense() {
+    openModal('مصروف جديد',
+      '<div class="form-grid">' +
+        field('البند', '<select name="category">' + options(expenseCategories().map((category) => ({ value: category, label: category }))) + '</select>') +
+        field('المبلغ', '<input type="number" step="0.01" min="0" inputmode="decimal" name="amount" value="">') +
+        field('طريقة الدفع', '<select name="method">' + options(paymentMethods().map((method) => ({ value: method, label: method }))) + '</select>') +
+        field('التاريخ', '<input type="date" name="date" value="' + today() + '">') +
+        field('ملاحظات', '<input type="text" name="note" value="">', 'wide') +
+      '</div>',
+      '<button class="btn" type="button" onclick="App.saveExpense()">حفظ</button>' +
+      '<button class="btn ghost" type="button" onclick="App.closeModal()">إلغاء</button>');
+  },
+
+  saveExpense() {
+    const box = document.getElementById('modal');
+    const amount = inputNumber(box, 'amount');
+    if (amount <= 0) { toast('اكتب مبلغ أكبر من صفر', 'bad'); return; }
+
+    addExpense({
+      category: inputValue(box, 'category'),
+      amount: amount,
+      method: inputValue(box, 'method'),
+      date: inputValue(box, 'date'),
+      note: inputValue(box, 'note'),
+    });
+
+    App.closeModal();
+    toast('اتسجل المصروف');
+    route();
+  },
+
+  deleteExpense(id) {
+    if (!window.confirm('تمسح المصروف ده؟')) return;
+    deleteExpense(id);
+    toast('اتمسح المصروف');
+    route();
+  },
+
+  // ---------- الخزنة ----------
+  openCashOpening() {
+    const methods = paymentMethods();
+
+    openModal('الأرصدة الافتتاحية للخزنة',
+      '<p class="small-note">اكتب اللي كان موجود معاك في كل طريقة دفع قبل ما تبدأ تستخدم النظام.</p>' +
+      '<div class="form-grid" style="margin-top:10px">' +
+        methods.map((method) =>
+          field(method, '<input type="number" step="0.01" inputmode="decimal" name="open-' + methods.indexOf(method) + '" value="' + cashOpening(method) + '">')
+        ).join('') +
+      '</div>',
+      '<button class="btn" type="button" onclick="App.saveCashOpening()">حفظ</button>' +
+      '<button class="btn ghost" type="button" onclick="App.closeModal()">إلغاء</button>');
+  },
+
+  saveCashOpening() {
+    const box = document.getElementById('modal');
+    const methods = paymentMethods();
+    DB.settings.cashOpening = DB.settings.cashOpening || {};
+    methods.forEach((method, index) => {
+      DB.settings.cashOpening[method] = inputNumber(box, 'open-' + index);
+    });
+    saveDB();
+    App.closeModal();
+    toast('اتحفظت الأرصدة الافتتاحية');
+    route();
+  },
+
+  // ---------- الأرباح ----------
+  printProfit(month) {
+    const stats = monthStats(month);
+
+    const months = recentMonths(6);
+    const rows = months.map((entry) => {
+      const row = monthStats(entry);
+      return '<tr><td>' + esc(entry) + '</td>' +
+        '<td class="num">' + money(row.sales) + '</td>' +
+        '<td class="num">' + money(row.cogs) + '</td>' +
+        '<td class="num">' + money(row.gross) + '</td>' +
+        '<td class="num">' + money(row.expenses) + '</td>' +
+        '<td class="num">' + money(row.net) + '</td></tr>';
+    }).join('');
+
+    const body =
+      '<div class="print-section">' +
+        '<div class="print-section-title">الشهر</div>' +
+        '<div class="print-lines">' +
+          line('المبيعات', money(stats.sales)) +
+          line('تكلفة البضاعة المباعة', money(stats.cogs)) +
+          line('الربح الإجمالي', money(stats.gross)) +
+          line('المصاريف', money(stats.expenses)) +
+          line('صافي الربح', money(stats.net)) +
+        '</div>' +
+      '</div>' +
+      '<div class="print-section">' +
+        '<div class="print-section-title">آخر ٦ شهور</div>' +
+        '<table class="print-table"><thead><tr><th>الشهر</th><th class="c-price">المبيعات</th>' +
+        '<th class="c-price">التكلفة</th><th class="c-price">الربح الإجمالي</th><th class="c-price">المصاريف</th>' +
+        '<th class="c-total">الصافي</th></tr></thead><tbody>' + rows + '</tbody></table>' +
+      '</div>';
+
+    openPrint(paper({
+      docAr: 'تقرير أرباح',
+      docEn: 'PROFIT REPORT',
+      company: DB.settings.company,
+      meta: [
+        { label: 'الشهر', value: month },
+        { label: 'الفواتير', value: String(stats.invoices.length) },
+        { label: 'المبيعات', value: money(stats.sales) },
+        { label: 'الصافي', value: money(stats.net) },
+      ],
+      body: body,
+      footNote: 'اتطبع ' + nowText(),
+      footerMark: 'GIANT',
+    }));
+  },
+
   // ---------- الإعدادات ----------
   saveSettings() {
     const root = document.getElementById('view');
@@ -2596,6 +3962,8 @@ function boot() {
       if (parts[0] === 'invoice') App.openInvoice(parts[1]);
       if (parts[0] === 'customer') App.go('customer', parts[1]);
       if (parts[0] === 'item') App.openItemMoves(parts[1]);
+      if (parts[0] === 'purchase') App.openPurchaseDoc(parts[1]);
+      if (parts[0] === 'supplier') App.go('supplier', parts[1]);
       return;
     }
 
