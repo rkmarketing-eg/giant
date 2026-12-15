@@ -1231,3 +1231,13 @@ body.sheet-open .bottomnav { display: none; }
 
 /* في الطباعة: أي حاجة متتطبعش */
 @media print { .no-print { display: none !important; } }
+
+/* خلايا الأرقام في الورق المطبوع: .num في الشاشة inline-block،
+   وده بيكسر جدول الطباعة، فبنرجّعها خلية جدول عادية. */
+.print-table td.num,
+.print-table th.num {
+  display: table-cell;
+  direction: ltr;
+  text-align: left;
+  unicode-bidi: isolate;
+}
