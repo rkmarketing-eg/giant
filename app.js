@@ -1158,6 +1158,7 @@ function demoData() {
   db.settings.phone = '0100 000 0000';
   db.settings.address = 'سوق الفاكهة والخضار — القاهرة';
   db.settings.openedAt = dayShift(today(), -40);
+  db.settings.cashOpening = { 'كاش': 1000, 'تحويل بنكي': 5000, 'إنستا باي': 0, 'فودافون كاش': 0, 'شيك': 0 };
 
   // الكود، الاسم، الوحدة، كام كجم في الوحدة، سعر البيع، سعر الكيلو، التكلفة، حد الطلب، رصيد افتتاحي
   const items = [
