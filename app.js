@@ -2397,12 +2397,12 @@ window.Screens.cash = {
 
     html += card('فلوسك فين',
       '<div class="table-wrap"><table class="table"><thead><tr>' +
-        '<th>الطريقة</th><th>رصيد افتتاحي</th><th>داخل</th><th>خارج</th><th>الرصيد</th>' +
+        '<th>الطريقة</th><th class="hide-sm">رصيد افتتاحي</th><th>داخل</th><th>خارج</th><th>الرصيد</th>' +
       '</tr></thead><tbody>' +
       methods.map((method) => {
         const flow = methodFlow(method, null, null);
         return '<tr><td>' + esc(method) + '</td>' +
-          '<td><span class="num">' + money(cashOpening(method)) + '</span></td>' +
+          '<td class="hide-sm"><span class="num">' + money(cashOpening(method)) + '</span></td>' +
           '<td><span class="num pos">' + money(flow.inflow) + '</span></td>' +
           '<td><span class="num neg">' + money(flow.outflow) + '</span></td>' +
           '<td><b class="num">' + money(methodBalance(method)) + '</b></td></tr>';
